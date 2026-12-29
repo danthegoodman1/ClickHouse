@@ -71,17 +71,6 @@ bool isNotEnoughMemoryErrorCode(int code)
         || code == ErrorCodes::CANNOT_MREMAP;
 }
 
-/// BigHouse: whether S3 refused the credentials of the request that failed, as it does once they have run out.
-static bool refusedByS3()
-{
-#if USE_AWS_S3
-    const auto * s3_exception = current_exception_cast<S3Exception *>();
-    return s3_exception && s3_exception->isAccessTokenExpiredError();
-#else
-    return false;
-#endif
-}
-
 bool isRetryableException(std::exception_ptr exception_ptr)
 {
     try
@@ -230,6 +219,10 @@ static IMergeTreeDataPart::Checksums checkDataPart(
         }
         catch (...)
         {
+            /// BigHouse: a read that failed says nothing of the file.
+            if (isRetryableException(std::current_exception()))
+                throw;
+
             throw Exception(
                 ErrorCodes::CORRUPTED_DATA,
                 "Failed to load file {} of data part {}, with error {}",
@@ -576,40 +569,17 @@ IMergeTreeDataPart::Checksums checkDataPart(
         read_settings.remote_fs_settings.prefetch = false;
         read_settings.local_fs_settings.method = LocalFSReadMethod::pread;
 
-        try
-        {
-            return checkDataPart(
-                data_part,
-                data_part_storage,
-                data_part->getColumns(),
-                data_part->getType(),
-                data_part->getFileNamesWithoutChecksums(),
-                read_settings,
-                require_checksums,
-                is_cancelled,
-                is_broken_projection,
-                throw_on_broken_projection);
-        }
-        catch (...)
-        {
-            if (isRetryableException(std::current_exception()))
-            {
-                LOG_DEBUG(
-                    getLogger("checkDataPart"),
-                    "Got retriable error {} checking data part {}, will return empty", data_part->name, getCurrentExceptionMessage(false));
-
-                /// BigHouse: a check that S3 refused read nothing. An empty answer would pass the part, and a load would save it.
-                if (refusedByS3())
-                    throw;
-
-                /// We were unable to check data part because of some temporary exception
-                /// like Memory limit exceeded. If part is actually broken we will retry check
-                /// with the next read attempt of this data part.
-                return IMergeTreeDataPart::Checksums{};
-            }
-            throw;
-        }
-
+        return checkDataPart(
+            data_part,
+            data_part_storage,
+            data_part->getColumns(),
+            data_part->getType(),
+            data_part->getFileNamesWithoutChecksums(),
+            read_settings,
+            require_checksums,
+            is_cancelled,
+            is_broken_projection,
+            throw_on_broken_projection);
     };
 
     try
@@ -629,20 +599,10 @@ IMergeTreeDataPart::Checksums checkDataPart(
     }
     catch (...)
     {
+        /// BigHouse: a check that could not read the part, for want of memory, network or credentials, says nothing of
+        /// it. An answer without checksums would pass the part, and a load would save it.
         if (isRetryableException(std::current_exception()))
-        {
-            LOG_DEBUG(
-                getLogger("checkDataPart"),
-                "Got retriable error {} checking data part {}, will return empty", data_part->name, getCurrentExceptionMessage(false));
-
-            if (refusedByS3())
-                throw;
-
-            /// We were unable to check data part because of some temporary exception
-            /// like Memory limit exceeded. If part is actually broken we will retry check
-            /// with the next read attempt of this data part.
-            return {};
-        }
+            throw;
         return drop_cache_and_check();
     }
 }
