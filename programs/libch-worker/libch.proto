@@ -35,7 +35,14 @@ message Tenant {
   string inodedb_endpoint = 1;
   // A key with the `write` grant, rooted at the tenant's directory.
   string inodedb_key = 2;
-  S3 s3 = 3;
+  // The tenant's bucket, under a name that says what InodeDB may hold beside it. A worker that does not know
+  // `bucket_only` finds no S3 location in such a request, and refuses it before it writes anything.
+  oneof storage {
+    // Files of up to 16 KiB live in InodeDB, and larger ones in the bucket.
+    S3 s3 = 3;
+    // Every file's bytes live in the bucket, whatever their size.
+    S3 bucket_only = 4;
+  }
 }
 
 message S3 {
@@ -47,6 +54,17 @@ message S3 {
   string region = 4;
   string access_key = 5;
   string secret_key = 6;
+  // The token that comes with temporary credentials. Empty for a key that lasts.
+  string session_token = 7;
+  UrlStyle url_style = 8;
+}
+
+// Where a request's URL names the bucket.
+enum UrlStyle {
+  // In its path: `host/bucket/key`.
+  PATH = 0;
+  // In its host: `bucket.host/key`.
+  VIRTUAL_HOSTED = 1;
 }
 
 message TableName {

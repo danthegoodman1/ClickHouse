@@ -116,7 +116,8 @@ Poco::AutoPtr<Poco::Util::XMLConfiguration> makeConfiguration(const libch::v1::T
 
     if (tenant.inodedb_endpoint().empty() || tenant.inodedb_key().empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "A request names the tenant's InodeDB store and key");
-    const auto & s3 = tenant.s3();
+    /// `bucket_only` says that the tenant's file contents stay out of InodeDB.
+    const auto & s3 = tenant.has_bucket_only() ? tenant.bucket_only() : tenant.s3();
     if (s3.endpoint().empty() || s3.bucket().empty() || s3.prefix().empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "A request names the tenant's S3 endpoint, bucket and prefix");
 
@@ -125,16 +126,37 @@ Poco::AutoPtr<Poco::Util::XMLConfiguration> makeConfiguration(const libch::v1::T
     std::string endpoint = s3.endpoint();
     while (endpoint.ends_with('/'))
         endpoint.pop_back();
+    const bool virtual_hosted = s3.url_style() == libch::v1::VIRTUAL_HOSTED;
+    if (virtual_hosted)
+    {
+        const size_t scheme = endpoint.find("://");
+        endpoint.insert(scheme == std::string::npos ? 0 : scheme + 3, s3.bucket() + ".");
+    }
+    else
+        endpoint += "/" + s3.bucket();
     config->setString(disk + ".type", "object_storage");
     config->setString(disk + ".object_storage_type", "s3");
     config->setString(disk + ".metadata_type", "inodedb");
-    config->setString(disk + ".endpoint", fmt::format("{}/{}/{}/", endpoint, s3.bucket(), s3.prefix()));
+    config->setString(disk + ".endpoint", fmt::format("{}/{}/", endpoint, s3.prefix()));
+    config->setString(disk + ".uri_style", virtual_hosted ? "virtual_hosted" : "path");
     config->setString(disk + ".access_key_id", s3.access_key());
     config->setString(disk + ".secret_access_key", s3.secret_key());
+    /// What the settings document may name of these two gives way: a token goes with the keys it came with.
+    config->remove(disk + ".session_token");
+    if (!s3.session_token().empty())
+        config->setString(disk + ".session_token", s3.session_token());
     if (!s3.region().empty())
         config->setString(disk + ".region", s3.region());
     config->setString(disk + ".inodedb_endpoint", tenant.inodedb_endpoint());
     config->setString(disk + ".inodedb_key", tenant.inodedb_key());
+    if (tenant.has_bucket_only())
+    {
+        const std::string inline_max = disk + ".inodedb_inline_file_max_bytes";
+        config->remove(inline_max);
+        config->setString(inline_max, "0");
+        if (config->getString(inline_max) != "0")
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "The settings let InodeDB hold files of a tenant that keeps them in its bucket");
+    }
     config->setString(disk + ".inodedb_read_only", "0");
     config->setString(disk + ".inodedb_writer_mode", "shared");
     /// An exclusive writer may be at work on the tenant's DDL or mutation, and an operation that replaced its
