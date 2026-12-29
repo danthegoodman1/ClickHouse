@@ -82,6 +82,9 @@ namespace LibchWorker
 namespace
 {
 
+/// How many parts load at once for a tenant that keeps every file in S3.
+constexpr size_t BUCKET_PART_LOADERS = 16;
+
 /// What a tenant's tables and views are made of. Table functions, dictionaries, the other database engines and
 /// every table engine that reaches outside the tenant's disk stay unregistered, so a definition that names one
 /// fails to attach.
@@ -291,6 +294,11 @@ void Engine::attachTenant(const libch::v1::Tenant & tenant, const std::string & 
 
     /// The context reads its configuration from here on, so the configuration comes first.
     Poco::AutoPtr<Poco::Util::XMLConfiguration> config = makeConfiguration(tenant, settings_xml, needs);
+
+    /// A plan or a merge loads its parts on the operation's own thread, which costs the least CPU. With every file in S3
+    /// a part takes a round trip for each of its small files, so those parts load side by side.
+    getActivePartsLoadingThreadPool().get().setMaxThreads(tenant.has_bucket_only() ? BUCKET_PART_LOADERS : 1);
+
     global_context->setConfig(config);
     global_context->setApplicationType(Context::ApplicationType::LOCAL);
 

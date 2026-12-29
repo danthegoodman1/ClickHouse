@@ -5366,17 +5366,21 @@ size_t MergeTreeData::clearUnusedPatchParts()
 MergeTreeData::DataPartsVector MergeTreeData::loadNamedParts(const Strings & names)
 {
     const auto disk = getStoragePolicy()->getDisks().front();
+    PartLoadingTreeNodes nodes;
+    nodes.reserve(names.size());
+    for (const auto & name : names)
+        nodes.push_back(std::make_shared<PartLoadingTree::Node>(MergeTreePartInfo::fromPartName(name, format_version), name, disk));
+
+    PartLoads loads(*this);
+    loads.start(std::move(nodes));
     DataPartsVector parts;
     parts.reserve(names.size());
-    for (const auto & name : names)
+    while (!loads.empty())
     {
-        const auto info = MergeTreePartInfo::fromPartName(name, format_version);
-        auto loaded = loadDataPartWithRetries(
-            info, name, disk, DataPartState::PreActive, data_parts_mutex,
-            loading_parts_initial_backoff_ms, loading_parts_max_backoff_ms, loading_parts_max_tries);
+        auto loaded = loads.next();
         if (loaded.is_broken || loaded.part->getState() == DataPartState::Outdated)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Part {} of {} is broken or was rolled back, so it cannot be loaded",
-                name, getStorageID().getNameForLogs());
+                loaded.part->name, getStorageID().getNameForLogs());
 
         /// As a refresh adds a part it listed: the part's directory has its name already.
         if (!loaded.part->is_duplicate)
