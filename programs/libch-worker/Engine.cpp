@@ -121,8 +121,8 @@ Poco::AutoPtr<Poco::Util::XMLConfiguration> makeConfiguration(const libch::v1::T
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "A request names the tenant's InodeDB store and key");
     /// `bucket_only` says that the tenant's file contents stay out of InodeDB.
     const auto & s3 = tenant.has_bucket_only() ? tenant.bucket_only() : tenant.s3();
-    if (s3.endpoint().empty() || s3.bucket().empty() || s3.prefix().empty())
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "A request names the tenant's S3 endpoint, bucket and prefix");
+    if (s3.endpoint().empty() || s3.bucket().empty())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "A request names the tenant's S3 endpoint and bucket");
 
     /// The tenant's disk, as a stock shared writer of the disk configures it.
     const std::string disk = fmt::format("storage_configuration.disks.{}", TENANT_DISK);
@@ -140,7 +140,8 @@ Poco::AutoPtr<Poco::Util::XMLConfiguration> makeConfiguration(const libch::v1::T
     config->setString(disk + ".type", "object_storage");
     config->setString(disk + ".object_storage_type", "s3");
     config->setString(disk + ".metadata_type", "inodedb");
-    config->setString(disk + ".endpoint", fmt::format("{}/{}/", endpoint, s3.prefix()));
+    /// A tenant without a prefix has the whole bucket.
+    config->setString(disk + ".endpoint", s3.prefix().empty() ? endpoint + "/" : fmt::format("{}/{}/", endpoint, s3.prefix()));
     config->setString(disk + ".uri_style", virtual_hosted ? "virtual_hosted" : "path");
     config->setString(disk + ".access_key_id", s3.access_key());
     config->setString(disk + ".secret_access_key", s3.secret_key());

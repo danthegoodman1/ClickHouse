@@ -49,7 +49,7 @@ message S3 {
   // The service's URL, as `http://127.0.0.1:11211`.
   string endpoint = 1;
   string bucket = 2;
-  // The disk's key prefix inside the bucket, without a leading or trailing slash.
+  // The disk's key prefix inside the bucket, without a leading or trailing slash. Empty, the disk has the whole bucket.
   string prefix = 3;
   string region = 4;
   string access_key = 5;
