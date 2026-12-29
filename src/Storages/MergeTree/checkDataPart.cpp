@@ -80,7 +80,9 @@ bool isRetryableException(std::exception_ptr exception_ptr)
 #if USE_AWS_S3
     catch (const S3Exception & s3_exception)
     {
-        return s3_exception.isRetryableError();
+        /// BigHouse: S3 refuses a read whose credentials have run out. That says nothing of the part, which other
+        /// credentials will find whole, so it must not be set aside as broken.
+        return s3_exception.isRetryableError() || s3_exception.isAccessTokenExpiredError();
     }
 #endif
 #if USE_AZURE_BLOB_STORAGE
