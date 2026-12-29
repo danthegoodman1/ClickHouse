@@ -2276,6 +2276,8 @@ protected:
     /// LOGICAL_ERROR, because the "is this part already present" check and the actual load are
     /// not done under a single lock).
     std::mutex refresh_parts_mutex;
+    /// BigHouse: the last refresh ended before it had loaded every part it found.
+    bool last_refresh_failed TSA_GUARDED_BY(refresh_parts_mutex) = false;
 
     static void incrementInsertedPartsProfileEvent(MergeTreeDataPartType type);
     static void incrementMergedPartsProfileEvent(MergeTreeDataPartType type);
@@ -2287,6 +2289,8 @@ protected:
         DataPartsVector * out_covered_parts);
 
     std::vector<LoadPartResult> loadDataPartsFromDisk(PartLoadingTreeNodes & parts_to_load);
+
+    class PartLoads;
 
     struct LightweightUpdateResult
     {

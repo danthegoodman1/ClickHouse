@@ -105,6 +105,8 @@ static struct InitFiu
     ONCE(rmt_lightweight_update_sleep_after_block_allocation) \
     ONCE(rmt_merge_task_sleep_in_prepare) \
     ONCE(merge_tree_refresh_parts_throw_once) \
+    ONCE(merge_tree_refresh_load_part_throw_once) \
+    PAUSEABLE_ONCE(merge_tree_refresh_load_part_pause) \
     REGULAR(patch_part_index_write_empty) \
     ONCE(s3_read_buffer_throw_expired_token) \
     ONCE(s3_send_request_throw_expired_token) \

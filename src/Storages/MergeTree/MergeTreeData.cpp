@@ -485,6 +485,8 @@ namespace FailPoints
     /// transient error (e.g. temporary disk unavailability). Used to test that the refresh task
     /// reschedules itself after such an error instead of stopping permanently.
     extern const char merge_tree_refresh_parts_throw_once[];
+    extern const char merge_tree_refresh_load_part_throw_once[];
+    extern const char merge_tree_refresh_load_part_pause[];
     /// Throws a retryable error (`MEMORY_LIMIT_EXCEEDED`) while loading every outdated part in the
     /// background. Used to test that the loading is retried later instead of terminating the server.
     extern const char merge_tree_load_outdated_parts_retryable_error[];
@@ -3094,6 +3096,113 @@ std::vector<MergeTreeData::LoadPartResult> MergeTreeData::loadDataPartsFromDisk(
     return loaded_parts;
 }
 
+/// BigHouse: loads parts for a table that is already loaded, side by side on the pool that loads a table's parts as it
+/// attaches, and hands them over in the order given, each as soon as it and those before it have loaded. A part that
+/// loaded and was never handed over leaves the index again, where a later refresh would pass over it.
+class MergeTreeData::PartLoads
+{
+public:
+    explicit PartLoads(MergeTreeData & data_)
+        : data(data_), pool(getActivePartsLoadingThreadPool().get()), runner(pool, ThreadName::MERGETREE_LOAD_ACTIVE_PARTS)
+    {
+    }
+
+    ~PartLoads()
+    {
+        abandoned = true;
+        for (const auto & task : tasks)
+            if (task->future.valid())
+                task->future.wait();
+        try
+        {
+            forgetWhatIsLeft();
+        }
+        catch (...)
+        {
+            tryLogCurrentException(data.log, "Cannot take parts that loaded and joined nothing out of the index");
+        }
+    }
+
+    /// Every part given so far has been handed over.
+    bool empty() const { return handed_over == parts.size(); }
+
+    void start(PartLoadingTreeNodes parts_)
+    {
+        parts = std::move(parts_);
+        tasks.clear();
+        handed_over = 0;
+        /// `next` loads the parts itself where a thread more would gain nothing.
+        if (parts.size() == 1 || pool.getMaxThreads() <= 1)
+            return;
+
+        /// With room for every task, none that the pool took is lost, so the destructor waits for each. They go ahead of
+        /// the parts of tables that attach, so a refresh keeps its pace beside them.
+        tasks.reserve(parts.size());
+        for (size_t i = 0; i < parts.size(); ++i)
+            tasks.push_back(runner.enqueueAndGiveOwnership([this, i] { return abandoned ? LoadPartResult{} : load(i); }, Priority{-1}));
+    }
+
+    /// The next part, `PreActive` unless it is broken, a duplicate or outdated. Throws what kept it from loading.
+    LoadPartResult next()
+    {
+        auto result = tasks.empty() ? load(handed_over) : tasks[handed_over]->future.get();
+        ++handed_over;
+        return result;
+    }
+
+private:
+    LoadPartResult load(size_t i)
+    {
+        /// The middle part, so that parts before it and behind it load.
+        if (i == parts.size() / 2)
+        {
+            FailPointInjection::pauseFailPoint(FailPoints::merge_tree_refresh_load_part_pause);
+            fiu_do_on(FailPoints::merge_tree_refresh_load_part_throw_once,
+            {
+                throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure to load part {}", parts[i]->name);
+            });
+        }
+        return data.loadDataPartWithRetries(
+            parts[i]->info, parts[i]->name, parts[i]->disk,
+            DataPartState::PreActive, data.data_parts_mutex, loading_parts_initial_backoff_ms,
+            loading_parts_max_backoff_ms, loading_parts_max_tries);
+    }
+
+    void forgetWhatIsLeft()
+    {
+        DataPartsVector left;
+        for (size_t i = handed_over; i < tasks.size(); ++i)
+        {
+            if (!tasks[i]->future.valid())
+                continue;
+            try
+            {
+                const auto result = tasks[i]->future.get();
+                if (result.part && !result.is_broken && !result.part->is_duplicate && result.part->getState() == DataPartState::PreActive)
+                    left.push_back(result.part);
+            }
+            catch (...)
+            {
+                tryLogCurrentException(data.log, fmt::format("Cannot load part {}", parts[i]->name));
+            }
+        }
+        if (left.empty())
+            return;
+        data.removePartsFromWorkingSetImmediatelyAndSetTemporaryState(left);
+        data.preactive_parts_cv.notify_all();
+        /// This removal skips `removePartsFinally`, so it owes the reclaim itself, as in `refreshDataPartsOnce`.
+        data.dropUniqueKeyBitmaps(left);
+    }
+
+    MergeTreeData & data;
+    ThreadPool & pool;
+    ThreadPoolCallbackRunnerLocal<LoadPartResult> runner;
+    PartLoadingTreeNodes parts;
+    std::vector<std::shared_ptr<ThreadPoolCallbackRunnerLocal<LoadPartResult>::Task>> tasks;
+    size_t handed_over = 0;
+    std::atomic<bool> abandoned = false;
+};
+
 bool MergeTreeData::isDiskEligibleForOrphanedPartsSearch(DiskPtr disk) const
 {
     SearchOrphanedPartsDisks mode = (*getSettings())[MergeTreeSetting::search_orphaned_parts_disks];
@@ -3655,16 +3764,26 @@ void MergeTreeData::refreshDataPartsOnce(UInt64 interval_milliseconds)
     bool have_lightweight_in_parts = false;
     bool have_parts_with_version_metadata = false;
 
+    /// BigHouse: a part costs a read or more for each of its small files, so the parts load side by side, as many at
+    /// once as the pool has threads. They join the table in the order listed, and none after one that fails, so a
+    /// query sees a partition's parts up to some block and the next refresh finds the rest still missing.
+    ///
+    /// Two cases load one part at a time. After a failed refresh, so that a part that keeps failing costs no reads of
+    /// the parts behind it, and loads that ran out of memory together get by alone. And with a UNIQUE KEY, where a
+    /// loaded part's delete bitmaps count for queries at once, and a query refuses those of a part yet to join.
+    const bool in_turn = std::exchange(last_refresh_failed, true) || metadata_snapshot->hasUniqueKey();
+    const size_t parts_at_once = in_turn ? 1 : std::max<size_t>(getActivePartsLoadingThreadPool().get().getMaxThreads(), 1);
+    PartLoads loads(*this);
+
     /// `seed` appends to `parts_to_add` inside the loop, so iterators and references into it do not stay valid.
     /// NOLINTNEXTLINE(modernize-loop-convert)
     for (size_t i = 0; i < parts_to_add.size(); ++i)
     {
         /// NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
         auto my_part = parts_to_add[i];
-        auto res = loadDataPartWithRetries(
-            my_part->info, my_part->name, my_part->disk,
-            DataPartState::PreActive, data_parts_mutex, loading_parts_initial_backoff_ms,
-            loading_parts_max_backoff_ms, loading_parts_max_tries);
+        if (loads.empty())
+            loads.start({parts_to_add.begin() + i, parts_to_add.begin() + i + std::min(parts_at_once, parts_to_add.size() - i)});
+        auto res = loads.next();
 
         /// BigHouse: a shared writer's own insert or merge added the part, under the parts lock, after it was listed.
         if (res.part->is_duplicate)
@@ -3716,6 +3835,8 @@ void MergeTreeData::refreshDataPartsOnce(UInt64 interval_milliseconds)
             have_parts_with_version_metadata |= res.part->wasInvolvedInTransaction();
         }
     }
+
+    last_refresh_failed = false;
 
     has_non_adaptive_index_granularity_parts = have_non_adaptive_parts;
     has_lightweight_delete_parts = have_lightweight_in_parts;
