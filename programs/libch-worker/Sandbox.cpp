@@ -8,6 +8,9 @@
 #include <cerrno>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
+
+#include <fmt/ranges.h>
 
 #if defined(OS_LINUX)
 #    include <fcntl.h>
@@ -346,21 +349,32 @@ int landlockVersion()
     return version < 0 ? 0 : static_cast<int>(version);
 }
 
-size_t threadsOfThisProcess()
+std::vector<std::string> otherThreads()
 {
-    return static_cast<size_t>(std::distance(fs::directory_iterator("/proc/self/task"), fs::directory_iterator{}));
+    const auto list = []
+    {
+        std::vector<std::string> names;
+        for (const auto & task : fs::directory_iterator("/proc/self/task"))
+        {
+            if (task.path().filename() == std::to_string(getpid()))
+                continue;
+            std::ifstream file(task.path() / "comm");
+            std::getline(file, names.emplace_back());
+        }
+        return names;
+    };
+    /// The kernel lists a joined thread among the process's tasks until its exit completes.
+    std::vector<std::string> names = list();
+    for (Stopwatch watch; !names.empty() && watch.elapsedMilliseconds() < 1000; names = list())
+        sched_yield();
+    return names;
 }
 
 void enterSandbox(const SandboxOptions & options, const std::string & directory)
 {
-    /// The rules bind this thread and what it starts. A thread that already runs would stay outside them. A thread
-    /// joined a moment ago, as the allocator's are, is still on the kernel's list of the process's tasks until
-    /// its exit completes, so the count gets a second to reach one.
-    size_t threads = threadsOfThisProcess();
-    for (Stopwatch watch; threads != 1 && watch.elapsedMilliseconds() < 1000; threads = threadsOfThisProcess())
-        sched_yield();
-    if (threads != 1)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "The sandbox starts on a process's only thread, and this process has {}", threads);
+    /// The rules bind this thread and what it starts. A thread that already runs would stay outside them.
+    if (const auto others = otherThreads(); !others.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "The sandbox starts on a process's only thread, and this process also has {}", fmt::join(others, ", "));
 
     /// No core file, and no other process of this user reads this one's memory or its files in `/proc`.
     if (::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
@@ -377,7 +391,7 @@ int landlockVersion()
     return 0;
 }
 
-size_t threadsOfThisProcess()
+std::vector<std::string> otherThreads()
 {
     throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Counting a process's threads needs Linux");
 }

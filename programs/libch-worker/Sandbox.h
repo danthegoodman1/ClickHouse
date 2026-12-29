@@ -39,7 +39,7 @@ void enterSandbox(const SandboxOptions & options, const std::string & directory)
 /// The Landlock ABI version of the running kernel, or zero when it has none.
 int landlockVersion();
 
-/// How many threads this process has.
-size_t threadsOfThisProcess();
+/// The names of this process's threads besides its first, which get a second to go: a joined thread may still be ending.
+std::vector<std::string> otherThreads();
 
 }

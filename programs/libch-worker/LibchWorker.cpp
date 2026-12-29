@@ -27,6 +27,7 @@
 
 #include <boost/algorithm/string/classification.hpp>
 #include <boost/algorithm/string/split.hpp>
+#include <fmt/ranges.h>
 
 #include <filesystem>
 #include <iostream>
@@ -448,8 +449,8 @@ void writeAll(int fd, const char * bytes, size_t size)
         if (::ioctl(STDIN_FILENO, FIONREAD, &available) != 0 || available == 0)
             _exit(0);
 
-        if (const size_t threads = threadsOfThisProcess(); threads != 1)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "A worker forks from its only thread, and it has {}", threads);
+        if (const auto others = otherThreads(); !others.empty())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "A worker forks from its only thread, and it also has {}", fmt::join(others, ", "));
 
         const std::string directory = fmt::format("{}/{}", path, number);
         fs::create_directories(directory);
