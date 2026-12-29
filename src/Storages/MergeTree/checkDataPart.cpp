@@ -71,6 +71,17 @@ bool isNotEnoughMemoryErrorCode(int code)
         || code == ErrorCodes::CANNOT_MREMAP;
 }
 
+/// BigHouse: whether S3 refused the credentials of the request that failed, as it does once they have run out.
+static bool refusedByS3()
+{
+#if USE_AWS_S3
+    const auto * s3_exception = current_exception_cast<S3Exception *>();
+    return s3_exception && s3_exception->isAccessTokenExpiredError();
+#else
+    return false;
+#endif
+}
+
 bool isRetryableException(std::exception_ptr exception_ptr)
 {
     try
@@ -587,6 +598,10 @@ IMergeTreeDataPart::Checksums checkDataPart(
                     getLogger("checkDataPart"),
                     "Got retriable error {} checking data part {}, will return empty", data_part->name, getCurrentExceptionMessage(false));
 
+                /// BigHouse: a check that S3 refused read nothing. An empty answer would pass the part, and a load would save it.
+                if (refusedByS3())
+                    throw;
+
                 /// We were unable to check data part because of some temporary exception
                 /// like Memory limit exceeded. If part is actually broken we will retry check
                 /// with the next read attempt of this data part.
@@ -619,6 +634,9 @@ IMergeTreeDataPart::Checksums checkDataPart(
             LOG_DEBUG(
                 getLogger("checkDataPart"),
                 "Got retriable error {} checking data part {}, will return empty", data_part->name, getCurrentExceptionMessage(false));
+
+            if (refusedByS3())
+                throw;
 
             /// We were unable to check data part because of some temporary exception
             /// like Memory limit exceeded. If part is actually broken we will retry check
