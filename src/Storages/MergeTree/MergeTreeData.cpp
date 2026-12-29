@@ -3723,21 +3723,37 @@ void MergeTreeData::refreshDataPartsOnce(UInt64 interval_milliseconds)
 
     /// BigHouse: an active part missing from an exact listing was dropped or merged away by the writer.
     /// Queries reading it keep it until they finish; the reader's InodeDB lease keeps its blobs.
-    if (listings_are_exact)
+    auto retire_vanished = [&](const std::function<bool(const MergeTreePartInfo &)> & leaves)
     {
+        if (!listings_are_exact)
+            return;
         auto part_lock = lockParts();
         DataPartsVector vanished;
         for (const auto & part : getDataPartsStateRange(DataPartState::Active))
-            if (!listed_part_names.contains(part->name) && (!complete_below || active_before_listing.contains(part->name)))
+            if (!listed_part_names.contains(part->name) && (!complete_below || active_before_listing.contains(part->name)) && leaves(part->info))
                 vanished.push_back(part);
         if (!vanished.empty())
         {
             LOG_DEBUG(log, "{} active parts vanished from the disk, e.g. {}", vanished.size(), vanished.front()->name);
             removePartsFromWorkingSet(nullptr, vanished, /*clear_without_timeout=*/ true, part_lock);
         }
-    }
+    };
 
     auto loading_tree = PartLoadingTree::build(std::move(parts_to_load), relative_data_path);
+
+    /// BigHouse: a part that was merged away stays until the listed part that covers it has loaded and takes its place, so a
+    /// refresh that fails before then leaves its rows to queries. Patches stay as long as the parts they apply to.
+    /// The tree's topmost parts are disjoint, so only the last to start at or before a part's first block can cover it.
+    std::map<std::pair<std::string_view, Int64>, const MergeTreePartInfo *> topmost;
+    loading_tree.traverse(/*recursive=*/ false, [&](const auto & node)
+    {
+        topmost.emplace(std::pair{std::string_view(node->info.getPartitionId()), node->info.min_block}, &node->info);
+    });
+    retire_vanished([&](const MergeTreePartInfo & info)
+    {
+        auto it = topmost.upper_bound({info.getPartitionId(), info.min_block});
+        return !info.isPatch() && (it == topmost.begin() || !std::prev(it)->second->contains(info));
+    });
 
     PartLoadingTreeNodes parts_to_add;
 
@@ -3795,6 +3811,9 @@ void MergeTreeData::refreshDataPartsOnce(UInt64 interval_milliseconds)
             if (res.is_broken)
                 LOG_ERROR(log, "The new data part {} appears broken - skip loading", res.part->name);
 
+            /// BigHouse: the vanished parts it was to replace leave first, as they may cover the listed ones loaded instead.
+            retire_vanished([&](const MergeTreePartInfo & info) { return my_part->info.contains(info); });
+
             if (!my_part->children.empty())
             {
                 auto part_lock = lockParts();
@@ -3835,6 +3854,9 @@ void MergeTreeData::refreshDataPartsOnce(UInt64 interval_milliseconds)
             have_parts_with_version_metadata |= res.part->wasInvolvedInTransaction();
         }
     }
+
+    /// BigHouse: every listed part has taken its place, so the vanished ones still here leave.
+    retire_vanished([](const MergeTreePartInfo &) { return true; });
 
     last_refresh_failed = false;
 
